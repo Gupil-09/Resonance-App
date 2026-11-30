@@ -1,0 +1,497 @@
+//
+//  AdminVerificationQueueViewController.swift
+//  Resonance
+//
+//  Manage Authors queue screen (search + segmented filtering + status cards).
+//
+
+import UIKit
+
+final class AdminVerificationQueueViewController: UITableViewController {
+
+    // MARK: - State
+
+    private enum FilterMode: Int {
+        case all = 0
+        case pending = 1
+        case approved = 2
+        case rejected = 3
+    }
+
+    private var allRequests: [VerificationRequest] = []
+    private var filteredRequests: [VerificationRequest] = []
+    private var searchQuery: String = ""
+    private var currentFilter: FilterMode = .all
+
+    // MARK: - UI Components
+
+    private let searchController = UISearchController(searchResultsController: nil)
+    private let segmentedControl = UISegmentedControl(items: ["All Users", "Pending", "Approved", "Rejected"])
+
+    // MARK: - Lifecycle
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        setupUI()
+        loadVerificationRequests()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(focusPendingFilter),
+            name: .adminQueueFocusPending,
+            object: nil
+        )
+        
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleVerificationDecisionMade),
+            name: .adminVerificationDecisionMade,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        loadVerificationRequests()
+        styleAdminTabBar()
+    }
+
+    // MARK: - UI Setup
+
+    private func setupUI() {
+        title = "Manage Authors"
+        
+        // Configure table view
+        tableView.backgroundColor = .systemGroupedBackground
+        tableView.separatorStyle = .singleLine
+        tableView.showsVerticalScrollIndicator = true
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "AuthorCell")
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.estimatedRowHeight = 80
+
+        // Configure search controller
+        searchController.searchResultsUpdater = self
+        searchController.obscuresBackgroundDuringPresentation = false
+        searchController.searchBar.placeholder = "Search by name or email"
+        searchController.searchBar.tintColor = .adminAccentTeal
+        searchController.searchBar.searchTextField.tintColor = .adminAccentTeal
+        
+        // Add search controller to navigation
+        navigationItem.searchController = searchController
+        navigationItem.hidesSearchBarWhenScrolling = false
+        definesPresentationContext = true
+
+        // Configure segmented control
+        configureSegmentedControl()
+
+        // Configure refresh control
+        let refreshControl = UIRefreshControl()
+        refreshControl.tintColor = .adminAccentTeal
+        refreshControl.addTarget(self, action: #selector(refreshData), for: .valueChanged)
+        self.refreshControl = refreshControl
+    }
+
+    private func configureSegmentedControl() {
+        segmentedControl.selectedSegmentIndex = FilterMode.all.rawValue
+        segmentedControl.selectedSegmentTintColor = .adminAccentTeal
+        segmentedControl.backgroundColor = .secondarySystemGroupedBackground
+        
+        // Configure text attributes
+        let normalAttributes: [NSAttributedString.Key: Any] = [
+            .foregroundColor: UIColor.secondaryLabel,
+            .font: UIFont.preferredFont(forTextStyle: .subheadline)
+        ]
+        let selectedAttributes: [NSAttributedString.Key: Any] = [
+            .foregroundColor: UIColor.white,
+            .font: UIFont.preferredFont(forTextStyle: .subheadline)
+        ]
+        
+        segmentedControl.setTitleTextAttributes(normalAttributes, for: .normal)
+        segmentedControl.setTitleTextAttributes(selectedAttributes, for: .selected)
+        segmentedControl.addTarget(self, action: #selector(filterChanged), for: .valueChanged)
+        
+        // Add as table header view
+        let headerView = UIView(frame: CGRect(x: 0, y: 0, width: tableView.bounds.width, height: 60))
+        headerView.backgroundColor = .systemGroupedBackground
+        
+        segmentedControl.translatesAutoresizingMaskIntoConstraints = false
+        headerView.addSubview(segmentedControl)
+        
+        NSLayoutConstraint.activate([
+            segmentedControl.topAnchor.constraint(equalTo: headerView.topAnchor, constant: 12),
+            segmentedControl.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 16),
+            segmentedControl.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -16),
+            segmentedControl.heightAnchor.constraint(equalToConstant: 32)
+        ])
+        
+        tableView.tableHeaderView = headerView
+    }
+
+
+
+    // MARK: - Data
+
+    private func loadVerificationRequests() {
+        Task {
+            do {
+                let fetched = try await AdminDataModel.shared.getVerificationRequestsAsync()
+                await MainActor.run {
+                    self.allRequests = fetched.sorted { $0.submissionDate > $1.submissionDate }
+                    self.applyFilters()
+                    self.refreshControl?.endRefreshing()
+                }
+            } catch {
+                await MainActor.run {
+                    self.allRequests = AdminDataModel.shared.getVerificationRequests().sorted { $0.submissionDate > $1.submissionDate }
+                    self.applyFilters()
+                    self.refreshControl?.endRefreshing()
+                }
+                print("Failed to load verification requests: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func applyFilters() {
+        let byStatus: [VerificationRequest]
+        switch currentFilter {
+        case .all:
+            byStatus = allRequests
+        case .pending:
+            byStatus = allRequests.filter { isPending($0.verificationStatus) }
+        case .approved:
+            byStatus = allRequests.filter { isApproved($0.verificationStatus) }
+        case .rejected:
+            byStatus = allRequests.filter { $0.verificationStatus == .rejected }
+        }
+
+        // Show one row per author (latest request wins) to avoid visual duplicates.
+        let dedupedByAuthor = latestRequestPerAuthor(from: byStatus)
+
+        let normalizedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedQuery.isEmpty {
+            filteredRequests = dedupedByAuthor
+        } else {
+            filteredRequests = dedupedByAuthor.filter { request in
+                request.authorName.lowercased().contains(normalizedQuery)
+                    || request.email.lowercased().contains(normalizedQuery)
+            }
+        }
+
+        tableView.reloadData()
+        updateEmptyStateIfNeeded()
+    }
+
+    private func latestRequestPerAuthor(from requests: [VerificationRequest]) -> [VerificationRequest] {
+        var latestByAuthor: [UUID: VerificationRequest] = [:]
+
+        for request in requests {
+            if let existing = latestByAuthor[request.authorId] {
+                if request.submissionDate > existing.submissionDate {
+                    latestByAuthor[request.authorId] = request
+                }
+            } else {
+                latestByAuthor[request.authorId] = request
+            }
+        }
+
+        return Array(latestByAuthor.values).sorted { $0.submissionDate > $1.submissionDate }
+    }
+
+    private func updateEmptyStateIfNeeded() {
+        guard filteredRequests.isEmpty else {
+            tableView.backgroundView = nil
+            return
+        }
+
+        let emptyLabel = UILabel()
+        emptyLabel.text = "No authors found"
+        emptyLabel.textColor = UIColor(white: 0.65, alpha: 1.0)
+        emptyLabel.font = UIFont.systemFont(ofSize: 18, weight: .semibold)
+        emptyLabel.textAlignment = .center
+        tableView.backgroundView = emptyLabel
+    }
+
+    private func isPending(_ status: AuthorVerificationStatus) -> Bool {
+        switch status {
+        case .documentsSubmitted, .aiAnalysisPending, .aiAnalysisCompleted, .adminReviewPending:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func isApproved(_ status: AuthorVerificationStatus) -> Bool {
+        status == .verified || status == .adminReviewCompleted
+    }
+
+    private func displayStatus(for status: AuthorVerificationStatus) -> AdminAuthorRequestCell.DisplayStatus {
+        if isPending(status) { return .pending }
+        if isApproved(status) { return .approved }
+        if status == .rejected { return .rejected }
+        return .pending
+    }
+
+    // MARK: - Actions
+
+    @objc private func filterChanged(_ sender: UISegmentedControl) {
+        currentFilter = FilterMode(rawValue: sender.selectedSegmentIndex) ?? .all
+        applyFilters()
+    }
+
+    @objc private func searchFieldChanged(_ sender: UITextField) {
+        searchQuery = sender.text ?? ""
+        applyFilters()
+    }
+
+    @objc private func refreshData() {
+        loadVerificationRequests()
+    }
+    
+    @objc private func handleVerificationDecisionMade() {
+        // Reload the queue when admin makes a decision (approve/reject)
+        loadVerificationRequests()
+    }
+
+    @objc private func focusPendingFilter() {
+        segmentedControl.selectedSegmentIndex = FilterMode.pending.rawValue
+        currentFilter = .pending
+        applyFilters()
+    }
+
+    func applyPendingPresetFromDashboard() {
+        focusPendingFilter()
+    }
+
+    // MARK: - Table DataSource
+
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        filteredRequests.count
+    }
+
+    override func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
+        104
+    }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        guard let cell = tableView.dequeueReusableCell(
+            withIdentifier: AdminAuthorRequestCell.reuseIdentifier,
+            for: indexPath
+        ) as? AdminAuthorRequestCell else {
+            return UITableViewCell()
+        }
+
+        let request = filteredRequests[indexPath.row]
+        cell.configure(
+            name: request.authorName,
+            email: request.email,
+            status: displayStatus(for: request.verificationStatus)
+        )
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        showReviewDetail(for: filteredRequests[indexPath.row])
+    }
+
+    // MARK: - Navigation
+
+    private func showReviewDetail(for request: VerificationRequest) {
+        performSegue(withIdentifier: "showReviewDetail", sender: request)
+    }
+
+    override func prepare(for segue: UIStoryboardSegue, sender: Any?) {
+        if segue.identifier == "showReviewDetail",
+           let detailVC = segue.destination as? AdminReviewDetailViewController,
+           let request = sender as? VerificationRequest {
+            detailVC.verificationRequest = request
+        }
+    }
+}
+
+// MARK: - Cell
+
+private final class AdminAuthorRequestCell: UITableViewCell {
+    static let reuseIdentifier = "AdminAuthorRequestCell"
+
+    enum DisplayStatus {
+        case pending
+        case approved
+        case rejected
+
+        var title: String {
+            switch self {
+            case .pending: return "Pending"
+            case .approved: return "Approved"
+            case .rejected: return "Rejected"
+            }
+        }
+
+        var textColor: UIColor {
+            switch self {
+            case .pending: return UIColor(red: 1.0, green: 0.69, blue: 0.05, alpha: 1.0)
+            case .approved: return UIColor(red: 0.0, green: 0.82, blue: 0.66, alpha: 1.0)
+            case .rejected: return UIColor(red: 1.0, green: 0.35, blue: 0.35, alpha: 1.0)
+            }
+        }
+
+        var backgroundColor: UIColor {
+            switch self {
+            case .pending: return UIColor(red: 0.33, green: 0.23, blue: 0.02, alpha: 1.0)
+            case .approved: return UIColor(red: 0.0, green: 0.30, blue: 0.24, alpha: 1.0)
+            case .rejected: return UIColor(red: 0.35, green: 0.08, blue: 0.10, alpha: 1.0)
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .pending: return "clock.fill"
+            case .approved: return "checkmark.circle.fill"
+            case .rejected: return "xmark.circle.fill"
+            }
+        }
+    }
+
+    private let cardView = UIView()
+    private let avatarView = UIView()
+    private let avatarLabel = UILabel()
+    private let nameLabel = UILabel()
+    private let emailLabel = UILabel()
+    private let statusPill = UIView()
+    private let statusIcon = UIImageView()
+    private let statusLabel = UILabel()
+    private let chevron = UIImageView(image: UIImage(systemName: "chevron.right"))
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
+        backgroundColor = UIColor(red: 0.051, green: 0.067, blue: 0.090, alpha: 1.0)
+        contentView.backgroundColor = backgroundColor
+        contentView.clipsToBounds = true
+        selectionStyle = .none
+
+        cardView.backgroundColor = UIColor(red: 0.15, green: 0.18, blue: 0.24, alpha: 1.0)
+        cardView.layer.cornerRadius = 16
+        cardView.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(cardView)
+
+        avatarView.backgroundColor = UIColor(red: 0.0, green: 0.82, blue: 0.66, alpha: 1.0)
+        avatarView.layer.cornerRadius = 22
+        avatarView.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(avatarView)
+
+        avatarLabel.font = UIFont.systemFont(ofSize: 22, weight: .bold)
+        avatarLabel.textColor = .white
+        avatarLabel.textAlignment = .center
+        avatarLabel.translatesAutoresizingMaskIntoConstraints = false
+        avatarView.addSubview(avatarLabel)
+
+        nameLabel.font = UIFont.systemFont(ofSize: 19, weight: .bold)
+        nameLabel.textColor = .white
+        nameLabel.numberOfLines = 1
+
+        emailLabel.font = UIFont.systemFont(ofSize: 16, weight: .medium)
+        emailLabel.textColor = UIColor(white: 0.64, alpha: 1.0)
+        emailLabel.numberOfLines = 1
+
+        statusPill.layer.cornerRadius = 18
+        statusPill.clipsToBounds = true
+        statusPill.translatesAutoresizingMaskIntoConstraints = false
+
+        statusIcon.translatesAutoresizingMaskIntoConstraints = false
+        statusPill.addSubview(statusIcon)
+
+        statusLabel.font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusPill.addSubview(statusLabel)
+
+        chevron.tintColor = UIColor(white: 0.62, alpha: 1.0)
+        chevron.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(chevron)
+
+        let textStack = UIStackView(arrangedSubviews: [nameLabel, emailLabel])
+        textStack.axis = .vertical
+        textStack.spacing = 6
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        cardView.addSubview(textStack)
+        cardView.addSubview(statusPill)
+
+        NSLayoutConstraint.activate([
+            cardView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
+            cardView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
+            cardView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
+            cardView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6),
+            cardView.heightAnchor.constraint(greaterThanOrEqualToConstant: 92),
+
+            avatarView.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 16),
+            avatarView.centerYAnchor.constraint(equalTo: cardView.centerYAnchor),
+            avatarView.widthAnchor.constraint(equalToConstant: 44),
+            avatarView.heightAnchor.constraint(equalToConstant: 44),
+
+            avatarLabel.centerXAnchor.constraint(equalTo: avatarView.centerXAnchor),
+            avatarLabel.centerYAnchor.constraint(equalTo: avatarView.centerYAnchor),
+
+            textStack.leadingAnchor.constraint(equalTo: avatarView.trailingAnchor, constant: 12),
+            textStack.centerYAnchor.constraint(equalTo: cardView.centerYAnchor),
+            textStack.trailingAnchor.constraint(lessThanOrEqualTo: statusPill.leadingAnchor, constant: -12),
+            textStack.topAnchor.constraint(greaterThanOrEqualTo: cardView.topAnchor, constant: 14),
+            textStack.bottomAnchor.constraint(lessThanOrEqualTo: cardView.bottomAnchor, constant: -14),
+
+            chevron.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -16),
+            chevron.centerYAnchor.constraint(equalTo: cardView.centerYAnchor),
+            chevron.widthAnchor.constraint(equalToConstant: 18),
+            chevron.heightAnchor.constraint(equalToConstant: 18),
+
+            statusPill.trailingAnchor.constraint(equalTo: chevron.leadingAnchor, constant: -10),
+            statusPill.centerYAnchor.constraint(equalTo: cardView.centerYAnchor),
+            statusPill.heightAnchor.constraint(equalToConstant: 36),
+            statusPill.widthAnchor.constraint(greaterThanOrEqualToConstant: 115),
+            statusPill.topAnchor.constraint(greaterThanOrEqualTo: cardView.topAnchor, constant: 14),
+            statusPill.bottomAnchor.constraint(lessThanOrEqualTo: cardView.bottomAnchor, constant: -14),
+
+            statusIcon.leadingAnchor.constraint(equalTo: statusPill.leadingAnchor, constant: 10),
+            statusIcon.centerYAnchor.constraint(equalTo: statusPill.centerYAnchor),
+            statusIcon.widthAnchor.constraint(equalToConstant: 16),
+            statusIcon.heightAnchor.constraint(equalToConstant: 16),
+
+            statusLabel.leadingAnchor.constraint(equalTo: statusIcon.trailingAnchor, constant: 6),
+            statusLabel.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -12),
+            statusLabel.centerYAnchor.constraint(equalTo: statusPill.centerYAnchor)
+        ])
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        nameLabel.text = nil
+        emailLabel.text = nil
+        avatarLabel.text = nil
+        statusLabel.text = nil
+        statusIcon.image = nil
+    }
+
+    func configure(name: String, email: String, status: DisplayStatus) {
+        let sanitizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sanitizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        nameLabel.text = sanitizedName.isEmpty ? "Unknown Author" : sanitizedName
+        emailLabel.text = sanitizedEmail.isEmpty ? "No email available" : sanitizedEmail
+        avatarLabel.text = String((nameLabel.text ?? "?").prefix(1)).uppercased()
+
+        statusPill.backgroundColor = status.backgroundColor
+        statusIcon.image = UIImage(systemName: status.icon)
+        statusIcon.tintColor = status.textColor
+        statusLabel.text = status.title
+        statusLabel.textColor = status.textColor
+    }
+}
